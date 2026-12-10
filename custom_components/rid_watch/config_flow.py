@@ -6,7 +6,6 @@ import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.const import UnitOfTime
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.selector import (
     DeviceSelector,
     DeviceSelectorConfig,
@@ -23,7 +22,7 @@ from .const import (
     MAX_TIMEOUT,
     MIN_TIMEOUT,
 )
-from .coordinator import RidWatchConfigEntry
+from .coordinator import RidWatchConfigEntry, receiver_entries
 
 _ESPHOME_DOMAIN = "esphome"
 _SCHEMA = vol.Schema(
@@ -47,16 +46,8 @@ _SCHEMA = vol.Schema(
 @callback
 def _receiver_errors(hass: HomeAssistant, device_ids: list[str]) -> dict[str, str]:
     """Validate device selection against the actual device registry."""
-    registry = dr.async_get(hass)
-    if not device_ids or any(
-        (device := registry.async_get(device_id)) is None
-        or not any(kind == dr.CONNECTION_NETWORK_MAC for kind, _ in device.connections)
-        or not any(
-            (entry := hass.config_entries.async_get_entry(entry_id)) is not None
-            and entry.domain == _ESPHOME_DOMAIN
-            for entry_id in device.config_entries
-        )
-        for device_id in device_ids
+    if not device_ids or not all(
+        any(receiver_entries(hass, device_id)) for device_id in device_ids
     ):
         return {CONF_RECEIVERS: "invalid_receivers"}
     return {}

@@ -71,7 +71,9 @@ class DroneLocation(GeolocationEvent):
             "channel": detection.channel,
             "rssi_dbm": detection.rssi,
             "altitude_m": position.altitude_m,
+            "altitude_reference": position.altitude_reference,
             "height_m": position.height_m,
+            "height_reference": position.height_reference,
             "speed_m_s": position.speed_m_s,
             "course_deg": position.course_deg,
         }

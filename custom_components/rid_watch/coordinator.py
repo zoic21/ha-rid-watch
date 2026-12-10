@@ -1,12 +1,14 @@
 """Connect the ESPHome broadcasts to Rid Watch entities."""
 
 import logging
+from collections.abc import Iterator
 from datetime import datetime, timedelta
 from time import monotonic
 
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.const import ATTR_DEVICE_ID
 from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
@@ -17,6 +19,20 @@ from .tracker import Detection, TrackStore
 _LOGGER = logging.getLogger(__name__)
 
 type RidWatchConfigEntry = ConfigEntry[RidWatchCoordinator]
+
+
+@callback
+def receiver_entries(hass: HomeAssistant, device_id: str) -> Iterator[ConfigEntry]:
+    """Find the ESPHome config entries owning this receiver's network device."""
+    device = dr.async_get(hass).async_get(device_id)
+    if device is None or not any(
+        kind == dr.CONNECTION_NETWORK_MAC for kind, _ in device.connections
+    ):
+        return
+    for entry_id in device.config_entries:
+        entry = hass.config_entries.async_get_entry(entry_id)
+        if entry is not None and entry.domain == "esphome":
+            yield entry
 
 
 class RidWatchCoordinator(DataUpdateCoordinator[tuple[Detection, ...]]):
@@ -31,6 +47,15 @@ class RidWatchCoordinator(DataUpdateCoordinator[tuple[Detection, ...]]):
         self._receivers = frozenset(config[CONF_RECEIVERS])
         self._tracks = TrackStore(config[CONF_TIMEOUT])
         self.data = ()
+        self.receivers_online = self._any_receiver_online()
+
+    def _any_receiver_online(self) -> bool:
+        # A loaded ESPHome entry may still be reconnecting its native API.
+        return any(
+            entry.state is ConfigEntryState.LOADED and entry.runtime_data.available
+            for device_id in self._receivers
+            for entry in receiver_entries(self.hass, device_id)
+        )
 
     @callback
     def async_start(self) -> None:
@@ -50,10 +75,12 @@ class RidWatchCoordinator(DataUpdateCoordinator[tuple[Detection, ...]]):
         if not isinstance(device_id, str) or device_id not in self._receivers:
             return
         if (frame := decode_frame(event.data)) is not None:
-            self._tracks.update(frame, monotonic())
+            self._tracks.update(frame, monotonic(), event.time_fired_timestamp)
 
     @callback
     def _async_publish(self, _now: datetime) -> None:
         data = self._tracks.snapshot(monotonic())
-        if data != self.data:
+        online = self._any_receiver_online()
+        if data != self.data or online != self.receivers_online:
+            self.receivers_online = online
             self.async_set_updated_data(data)

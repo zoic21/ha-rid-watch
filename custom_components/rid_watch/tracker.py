@@ -29,7 +29,42 @@ class _Track:
     identifiers: dict[IdentifierType, str] = field(default_factory=dict)
     sources: deque[str] = field(default_factory=lambda: deque(maxlen=8))
     position: Position | None = None
-    position_time: float = 0.0
+    position_time: float = float("-inf")
+    last_timestamp_ds: int | None = None
+    recent_untimed: deque[tuple[str, str, int, Position]] = field(
+        default_factory=lambda: deque(maxlen=8)
+    )
+
+    def update_position(
+        self, frame: Frame, now: float, utc: float, timeout: int
+    ) -> None:
+        """Keep radio presence and measurement freshness independent."""
+        position = frame.position
+        if position is None:
+            return
+
+        measured_at = now
+        if position.timestamp_ds is not None:
+            # The wire timestamp wraps every UTC hour, including at midnight.
+            hour = round((utc - position.timestamp_ds / 10) / 3600)
+            stamp = hour * 36_000 + position.timestamp_ds
+            age = utc - stamp / 10
+            if age < -1 or age >= timeout:
+                return
+            if self.last_timestamp_ds is not None and stamp <= self.last_timestamp_ds:
+                return
+            self.last_timestamp_ds = stamp
+            measured_at -= max(0.0, age)
+        elif frame.counter is not None:
+            # Multiple receivers can forward the same untimed Wi-Fi pack.
+            key = (frame.source_mac, frame.transport, frame.counter, position)
+            if key in self.recent_untimed:
+                return
+            self.recent_untimed.append(key)
+
+        if measured_at >= self.position_time:
+            self.position = position
+            self.position_time = measured_at
 
     def matches(self, frame: Frame) -> bool:
         """Recognize the same aircraft across transports or a change of MAC."""
@@ -64,7 +99,7 @@ class TrackStore:
         self._keys = count(1)
         self._timeout = timeout
 
-    def update(self, frame: Frame, now: float) -> None:
+    def update(self, frame: Frame, now: float, utc: float) -> None:
         """Associate a valid frame with its aircraft."""
         self._expire(now)
         matches = [track for track in self._tracks.values() if track.matches(frame)]
@@ -94,9 +129,7 @@ class TrackStore:
         track.remember_source(frame.source_mac)
         for identifier in sorted(frame.identifiers):
             track.identifiers[identifier.kind] = identifier.value
-        if frame.position is not None:
-            track.position = frame.position
-            track.position_time = now
+        track.update_position(frame, now, utc, self._timeout)
         track.frame = frame
         track.last_seen = now
 
@@ -110,6 +143,14 @@ class TrackStore:
         ):
             track.position = duplicate.position
             track.position_time = duplicate.position_time
+        if duplicate.last_timestamp_ds is not None and (
+            track.last_timestamp_ds is None
+            or duplicate.last_timestamp_ds > track.last_timestamp_ds
+        ):
+            track.last_timestamp_ds = duplicate.last_timestamp_ds
+        for key in duplicate.recent_untimed:
+            if key not in track.recent_untimed:
+                track.recent_untimed.appendleft(key)
         del self._tracks[duplicate.key]
 
     def _expire(self, now: float) -> None:

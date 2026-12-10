@@ -2,7 +2,7 @@
 
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import IntEnum
 from struct import Struct
 
@@ -41,6 +41,10 @@ class Position:
     height_m: float | None = None
     speed_m_s: float | None = None
     course_deg: int | None = None
+    altitude_reference: str | None = None
+    height_reference: str | None = None
+    # Freshness metadata should not trigger entity writes for a stationary aircraft.
+    timestamp_ds: int | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -54,6 +58,7 @@ class Frame:
     rssi: int
     identifiers: frozenset[AircraftID]
     position: Position | None
+    counter: int | None
 
 
 def decode_frame(data: Mapping[str, object]) -> Frame | None:
@@ -108,6 +113,7 @@ def decode_frame(data: Mapping[str, object]) -> Frame | None:
         rssi_dbm,
         frozenset(identifiers),
         position,
+        payload[0] if transport != "fr_beacon" else None,
     )
 
 
@@ -171,6 +177,7 @@ def _decode_location(message: bytes) -> Position | None:
     if flags & 0x02:
         course += 180
     speed_m_s = speed * 0.75 + 63.75 if flags & 0x01 else speed * 0.25
+    timestamp_ds = int.from_bytes(message[21:23], "little")
     return Position(
         latitude,
         longitude,
@@ -178,6 +185,9 @@ def _decode_location(message: bytes) -> Position | None:
         height * 0.5 - 1000 if height else None,
         speed_m_s if speed_m_s < 255 else None,
         course if course < 360 else None,
+        altitude_reference="wgs84_ellipsoid" if altitude else None,
+        height_reference=("ground" if flags & 0x04 else "takeoff") if height else None,
+        timestamp_ds=timestamp_ds if timestamp_ds <= 36_000 else None,
     )
 
 
@@ -192,9 +202,7 @@ def _decode_french(payload: bytes) -> tuple[set[AircraftID], Position | None]:
         offset += 2
         if size > len(payload) - offset:
             return set(), None
-        if kind in _FR_FIELD_SIZES and _FR_FIELD_SIZES[kind] == size:
-            fields[kind] = payload[offset : offset + size]
-        elif kind == 3 and 1 <= size <= 20:
+        if _FR_FIELD_SIZES.get(kind) == size or (kind == 3 and 1 <= size <= 20):
             fields[kind] = payload[offset : offset + size]
         offset += size
     if fields.get(1) != b"\x01":
@@ -220,6 +228,8 @@ def _decode_french(payload: bytes) -> tuple[set[AircraftID], Position | None]:
         int.from_bytes(fields[7], "big", signed=True) if 7 in fields else None,
         fields[10][0] if 10 in fields else None,
         course if course < 360 else None,
+        altitude_reference="mean_sea_level" if 6 in fields else None,
+        height_reference="takeoff_or_pilot" if 7 in fields else None,
     )
 
 

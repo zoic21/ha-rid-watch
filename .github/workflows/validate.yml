@@ -27,3 +27,33 @@ jobs:
         with:
           category: integration
           comment: "false"
+
+  tests:
+    name: Home Assistant and receiver tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.14"
+      - run: python -m pip install pytest-homeassistant==2026.12.1
+      - run: python -m pytest -p no:respx -o asyncio_mode=auto -o asyncio_default_fixture_loop_scope=function
+
+  firmware:
+    name: Compile ESP32-S3 firmware
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - run: python -m pip install esphome==2026.11.2
+      - name: Compile example with a temporary API key
+        working-directory: esphome
+        run: |
+          echo "rid_watch_api_key: $(openssl rand -base64 32)" > secrets.yaml
+          esphome compile rid-watch.yaml
