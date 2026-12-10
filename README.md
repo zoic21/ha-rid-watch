@@ -37,7 +37,7 @@ recorder:
 
 The firmware targets the Waveshare ESP32-S3-ETH PoE with W5500 Ethernet. It passively scans Wi-Fi channels 1–13, prioritizes channel 6 and varies the first dwell of each scan to improve reception of periodic signals, and recognizes Remote ID Wi-Fi Beacon, Wi-Fi NAN, and French electronic identification beacons. Both ASD-STAN and legacy Parrot Remote ID beacons are supported. Each matching vendor block is forwarded separately.
 
-1. Copy [`rid-watch.yaml`](esphome/rid-watch.yaml) and [`rid_watch_receiver.h`](esphome/rid_watch_receiver.h) to the same ESPHome configuration directory.
+1. Copy [`rid-watch.yaml`](esphome/rid-watch.yaml), [`rid_watch_receiver.h`](esphome/rid_watch_receiver.h) and [`rid_watch_parser.h`](esphome/rid_watch_parser.h) to the same ESPHome configuration directory. If you maintain your own YAML, list both headers under `esphome.includes` so ESPHome copies them into the build.
 2. Set `rid_watch_api_key` in ESPHome's `secrets.yaml` to a base64-encoded 32-byte key generated with `openssl rand -base64 32`. The API and OTA updates use the same key.
 3. Validate and flash the firmware with ESPHome 2026.11.2 or newer. Connect the receiver over Ethernet and add it to the ESPHome integration in Home Assistant.
 4. Listen for `esphome.rid_watch_frame` in **Developer tools → Events** to verify reception.

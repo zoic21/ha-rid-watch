@@ -1,3 +1,4 @@
+#include "../esphome/rid_watch_parser.h"
 #include "../esphome/rid_watch_receiver.h"
 
 #include <algorithm>
