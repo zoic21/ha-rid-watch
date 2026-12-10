@@ -1,0 +1,52 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Set up Rid Watch",
+        "description": "Select the ESPHome devices running the Rid Watch receiver firmware.",
+        "data": {
+          "receivers": "ESPHome receivers",
+          "timeout": "Detection timeout"
+        },
+        "data_description": {
+          "timeout": "Remove a detection after this many seconds without a report."
+        }
+      }
+    },
+    "error": {
+      "invalid_receivers": "Select at least one main ESPHome receiver device."
+    },
+    "abort": {
+      "already_configured": "Rid Watch is already configured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Rid Watch options",
+        "data": {
+          "receivers": "ESPHome receivers",
+          "timeout": "Detection timeout"
+        },
+        "data_description": {
+          "timeout": "Remove a detection after this many seconds without a report."
+        }
+      }
+    },
+    "error": {
+      "invalid_receivers": "Select at least one main ESPHome receiver device."
+    }
+  },
+  "entity": {
+    "sensor": {
+      "drone_count": {
+        "name": "Drones detected"
+      }
+    },
+    "binary_sensor": {
+      "drone_presence": {
+        "name": "Drone detected"
+      }
+    }
+  }
+}

@@ -2,9 +2,11 @@
   "domain": "rid_watch",
   "name": "Rid Watch",
   "codeowners": ["@zoic21"],
+  "config_flow": true,
   "documentation": "https://github.com/zoic21/ha-rid-watch",
   "integration_type": "hub",
   "iot_class": "local_push",
   "issue_tracker": "https://github.com/zoic21/ha-rid-watch/issues",
-  "version": "0.0.1"
+  "single_config_entry": true,
+  "version": "0.1.0"
 }

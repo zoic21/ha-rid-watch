@@ -1,8 +1,26 @@
 # Rid Watch
 
-Rid Watch is a Home Assistant integration in development for receiving and decoding drone Remote ID broadcasts locally.
+Rid Watch is a Home Assistant integration that decodes drone Remote ID broadcasts received by an ESPHome device on the local network.
 
-The ESP32 receiver captures Remote ID broadcasts and forwards their payloads to Home Assistant over Ethernet. The Rid Watch integration will decode those payloads and expose detections.
+The ESP32 receiver forwards Wi-Fi Beacon, Wi-Fi NAN, and French electronic identification payloads to Home Assistant over Ethernet.
+
+## Home Assistant integration
+
+1. In HACS, add `https://github.com/zoic21/ha-rid-watch` as a custom repository of type **Integration**. Download Rid Watch and restart Home Assistant.
+2. Set up at least one receiver as described below and add it to the ESPHome integration.
+3. Go to **Settings → Devices & services → Add integration → Rid Watch**. Select the ESPHome receivers and enter the detection timeout (30 seconds by default).
+
+Rid Watch adds a drone count and a binary sensor that turns on while at least one drone is detected. For a live map, add a Home Assistant Map card with `rid_watch` as a geolocation source.
+
+```yaml
+type: map
+geo_location_sources:
+  - rid_watch
+```
+
+Map markers show each drone's last available position, altitude, height, speed, course, and receiver signal when provided. A marker disappears when its position expires. A drone can still count as detected while its identification messages are being received. Reports from several receivers are grouped by aircraft identifier when available and by transmitter address otherwise.
+
+Rid Watch keeps active detections in memory. Home Assistant's recorder can retain the published entity states according to its configuration.
 
 ## ESPHome receiver
 
@@ -17,8 +35,16 @@ The event carries `version` (`1`), `receiver`, `transport`, `source_mac`, `chann
 
 Change `rid_wifi_country` and `rid_wifi_channels` together if you use the receiver outside France. Set `rid_wifi_channels: "6"` to monitor that channel continuously.
 
-## Project status
+## Protocol references
 
-The ESPHome receiver can forward raw payloads to the Home Assistant event bus. The Remote ID decoder and Rid Watch setup flow are still in development.
+- [OpenDroneID reference implementation](https://github.com/opendroneid/opendroneid-core-c)
+- [French electronic identification TLVs](https://www.legifrance.gouv.fr/jorf/id/JORFTEXT000039685188)
 
-Once the first functional version is available, Rid Watch can be added in HACS as a custom repository of type **Integration** using `https://github.com/zoic21/ha-rid-watch`.
+## Development
+
+Run the integration tests with Python 3.14 and `pytest-homeassistant`.
+
+```sh
+python -m pip install pytest-homeassistant==2026.12.1
+python -m pytest -p no:respx -o asyncio_mode=auto -o asyncio_default_fixture_loop_scope=function
+```
