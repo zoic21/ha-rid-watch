@@ -1,20 +1,29 @@
-"""Connect the ESPHome broadcasts to Rid Watch entities."""
+"""Read Remote ID frames over the native ESPHome connection."""
 
+from __future__ import annotations
+
+import asyncio
+import json
 import logging
 from collections.abc import Iterator
 from datetime import datetime, timedelta
-from time import monotonic
+from time import monotonic, time
+from typing import TYPE_CHECKING
 
+from aioesphomeapi import APIConnectionError
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
-from homeassistant.const import ATTR_DEVICE_ID
-from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
-from .const import CONF_RECEIVERS, CONF_TIMEOUT, DOMAIN, EVENT_FRAME
+from .const import CONF_RECEIVERS, CONF_TIMEOUT, DOMAIN, READ_ACTION
 from .protocol import decode_frame
 from .tracker import Detection, TrackStore
+
+if TYPE_CHECKING:
+    from homeassistant.components.esphome.entry_data import RuntimeEntryData
+
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -45,42 +54,106 @@ class RidWatchCoordinator(DataUpdateCoordinator[tuple[Detection, ...]]):
         super().__init__(hass, _LOGGER, config_entry=entry, name=DOMAIN)
         config = entry.data | entry.options
         self._receivers = frozenset(config[CONF_RECEIVERS])
-        self._tracks = TrackStore(config[CONF_TIMEOUT])
+        self._timeout = config[CONF_TIMEOUT]
+        self._tracks = TrackStore(self._timeout)
+        self._healthy: dict[str, RuntimeEntryData] = {}
         self.data = ()
-        self.receivers_online = self._any_receiver_online()
+        self.receivers_online = False
 
-    def _any_receiver_online(self) -> bool:
-        # A loaded ESPHome entry may still be reconnecting its native API.
-        return any(
-            entry.state is ConfigEntryState.LOADED and entry.runtime_data.available
-            for device_id in self._receivers
-            for entry in receiver_entries(self.hass, device_id)
-        )
+    def _connected_receiver(self, device_id: str) -> RuntimeEntryData | None:
+        for entry in receiver_entries(self.hass, device_id):
+            if entry.state is ConfigEntryState.LOADED and entry.runtime_data.available:
+                return entry.runtime_data
+        return None
 
     @callback
     def async_start(self) -> None:
-        """Subscribe to the radio feed and schedule track expiration."""
-        self.config_entry.async_on_unload(
-            self.hass.bus.async_listen(EVENT_FRAME, self._async_ingest)
-        )
+        """Start one native read per receiver and schedule track expiration."""
+        for device_id in self._receivers:
+            self.config_entry.async_create_background_task(
+                self.hass,
+                self._async_read_receiver(device_id),
+                f"Rid Watch reader {device_id}",
+            )
         self.config_entry.async_on_unload(
             async_track_time_interval(
                 self.hass, self._async_publish, timedelta(seconds=1)
             )
         )
 
-    @callback
-    def _async_ingest(self, event: Event) -> None:
-        device_id = event.data.get(ATTR_DEVICE_ID)
-        if not isinstance(device_id, str) or device_id not in self._receivers:
-            return
-        if (frame := decode_frame(event.data)) is not None:
-            self._tracks.update(frame, monotonic(), event.time_fired_timestamp)
+    async def _async_read_receiver(self, device_id: str) -> None:
+        """Renew a five-second long poll on the current ESPHome connection."""
+        while True:
+            runtime = self._connected_receiver(device_id)
+            if runtime is not None:
+                action = next(
+                    (
+                        service
+                        for service in runtime.services.values()
+                        if service.name == READ_ACTION and not service.args
+                    ),
+                    None,
+                )
+                if action is not None:
+                    try:
+                        response = await runtime.client.execute_service(
+                            action,
+                            {},
+                            return_response=True,
+                            timeout=10.0,
+                        )
+                        if (
+                            runtime is self._connected_receiver(device_id)
+                            and response
+                            and response.success
+                            and response.response_data
+                            and self._ingest_batch(response.response_data, runtime.name)
+                        ):
+                            self._healthy[device_id] = runtime
+                            continue
+                    except (APIConnectionError, TimeoutError, ValueError) as err:
+                        _LOGGER.debug(
+                            "Could not read frames from %s: %s", runtime.name, err
+                        )
+            self._healthy.pop(device_id, None)
+            await asyncio.sleep(1)
+
+    def _ingest_batch(self, payload: bytes, receiver: str) -> bool:
+        """Consume an API response in memory, using each frame's capture time."""
+        if len(payload) > 8192:
+            return False
+        batch = json.loads(payload)
+        if (
+            not isinstance(batch, dict)
+            or type(batch.get("version")) is not int
+            or batch["version"] != 1
+        ):
+            return False
+        rows = batch.get("frames")
+        if (
+            batch.get("ready") is not True
+            or not isinstance(rows, list)
+            or len(rows) > 4
+        ):
+            return False
+        now, utc = monotonic(), time()
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            age = row.get("age_ms")
+            if type(age) is not int or not 0 <= age < self._timeout * 1000:
+                continue
+            if (frame := decode_frame(row, receiver)) is not None:
+                self._tracks.update(frame, now, utc, age / 1000)
+        return True
 
     @callback
     def _async_publish(self, _now: datetime) -> None:
         data = self._tracks.snapshot(monotonic())
-        online = self._any_receiver_online()
+        online = any(
+            self._connected_receiver(device_id) is runtime
+            for device_id, runtime in self._healthy.items()
+        )
         if data != self.data or online != self.receivers_online:
             self.receivers_online = online
             self.async_set_updated_data(data)

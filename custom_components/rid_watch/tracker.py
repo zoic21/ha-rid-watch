@@ -99,9 +99,10 @@ class TrackStore:
         self._keys = count(1)
         self._timeout = timeout
 
-    def update(self, frame: Frame, now: float, utc: float) -> None:
+    def update(self, frame: Frame, now: float, utc: float, age: float = 0.0) -> None:
         """Associate a valid frame with its aircraft."""
         self._expire(now)
+        received = now - age
         matches = [track for track in self._tracks.values() if track.matches(frame)]
         if matches:
             track = next(
@@ -119,7 +120,7 @@ class TrackStore:
             if len(self._tracks) == MAX_TRACKS:
                 oldest = min(self._tracks.values(), key=lambda item: item.last_seen)
                 del self._tracks[oldest.key]
-            track = _Track(next(self._keys), frame, now)
+            track = _Track(next(self._keys), frame, received)
             self._tracks[track.key] = track
 
         # A transmitter address may be reused by an aircraft with a different ID.
@@ -129,9 +130,10 @@ class TrackStore:
         track.remember_source(frame.source_mac)
         for identifier in sorted(frame.identifiers):
             track.identifiers[identifier.kind] = identifier.value
-        track.update_position(frame, now, utc, self._timeout)
-        track.frame = frame
-        track.last_seen = now
+        track.update_position(frame, received, utc - age, self._timeout)
+        if received >= track.last_seen:
+            track.frame = frame
+            track.last_seen = received
 
     def _merge(self, track: _Track, duplicate: _Track) -> None:
         for kind, value in duplicate.identifiers.items():
@@ -151,6 +153,9 @@ class TrackStore:
         for key in duplicate.recent_untimed:
             if key not in track.recent_untimed:
                 track.recent_untimed.appendleft(key)
+        if duplicate.last_seen > track.last_seen:
+            track.last_seen = duplicate.last_seen
+            track.frame = duplicate.frame
         del self._tracks[duplicate.key]
 
     def _expire(self, now: float) -> None:

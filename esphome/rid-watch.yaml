@@ -45,11 +45,21 @@ ethernet:
 logger:
 
 api:
-  id: rid_api
-  homeassistant_services: true
   reboot_timeout: 0s
   encryption:
     key: !secret rid_watch_api_key
+  actions:
+    - action: rid_watch_read_frames
+      supports_response: only
+      then:
+        - lambda: rid_watch::receiver.begin_read();
+        - wait_until:
+            condition:
+              lambda: return rid_watch::receiver.can_reply();
+            timeout: 5s
+        - api.respond:
+            data: !lambda |-
+              rid_watch::receiver.read_frames(root);
 
 ota:
   - platform: esphome
@@ -59,4 +69,4 @@ interval:
   - interval: 25ms
     then:
       - lambda: |-
-          rid_watch::receiver.poll(id(rid_api).is_connected_with_state_subscription());
+          rid_watch::receiver.poll();

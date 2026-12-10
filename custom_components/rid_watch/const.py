@@ -1,7 +1,7 @@
 """Constants for Rid Watch."""
 
 DOMAIN = "rid_watch"
-EVENT_FRAME = "esphome.rid_watch_frame"
+READ_ACTION = "rid_watch_read_frames"
 CONF_RECEIVERS = "receivers"
 CONF_TIMEOUT = "timeout"
 DEFAULT_TIMEOUT = 30

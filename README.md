@@ -10,7 +10,7 @@ The ESP32 receiver forwards Wi-Fi Beacon, Wi-Fi NAN, and French electronic ident
 2. Set up at least one receiver as described below and add it to the ESPHome integration.
 3. Go to **Settings → Devices & services → Add integration → Rid Watch**. Select the ESPHome receivers and enter the detection timeout (30 seconds by default).
 
-Rid Watch adds a drone count and a binary sensor that turns on while at least one drone is detected. Both sensors become unavailable when all selected ESPHome receivers are disconnected. For a live map, add a Home Assistant Map card with `rid_watch` as a geolocation source.
+Rid Watch adds a drone count and a binary sensor that turns on while at least one drone is detected. Both sensors become unavailable until at least one selected receiver is connected and responds with its radio ready. For a live map, add a Home Assistant Map card with `rid_watch` as a geolocation source.
 
 ```yaml
 type: map
@@ -24,14 +24,9 @@ Timestamped OpenDroneID positions expire from the time of measurement. Duplicate
 
 The marker's `altitude_reference` specifies the reference for `altitude_m`. OpenDroneID uses the WGS84 ellipsoid (`wgs84_ellipsoid`), while French beacons use mean sea level (`mean_sea_level`). The `height_reference` attribute gives the reference for `height_m` when supplied.
 
-Rid Watch keeps active detections in memory. Home Assistant's Recorder also stores incoming raw frame events by default. To keep the history of the count and presence entities and skip the raw frames, merge this exclusion into your existing `configuration.yaml` and restart Home Assistant.
+Rid Watch reads raw frames over the receiver's existing encrypted ESPHome API connection and decodes them in memory. Recorder can keep the normal history of the count and presence entities without a raw event for each frame. No Recorder configuration is required.
 
-```yaml
-recorder:
-  exclude:
-    event_types:
-      - esphome.rid_watch_frame
-```
+**Upgrading from 0.1.0:** Update the HACS integration and flash each selected receiver with the three ESPHome files from the same release. Keep your existing API key and receiver selection. A receiver running the old firmware will appear unavailable to Rid Watch and will continue sending raw events until it is updated. After updating all receivers, you can remove the previous `esphome.rid_watch_frame` exclusion if you added it.
 
 ## ESPHome receiver
 
@@ -40,9 +35,9 @@ The firmware targets the Waveshare ESP32-S3-ETH PoE with W5500 Ethernet. It pass
 1. Copy [`rid-watch.yaml`](esphome/rid-watch.yaml), [`rid_watch_receiver.h`](esphome/rid_watch_receiver.h) and [`rid_watch_parser.h`](esphome/rid_watch_parser.h) to the same ESPHome configuration directory. If you maintain your own YAML, list both headers under `esphome.includes` so ESPHome copies them into the build.
 2. Set `rid_watch_api_key` in ESPHome's `secrets.yaml` to a base64-encoded 32-byte key generated with `openssl rand -base64 32`. The API and OTA updates use the same key.
 3. Validate and flash the firmware with ESPHome 2026.11.2 or newer. Connect the receiver over Ethernet and add it to the ESPHome integration in Home Assistant.
-4. Listen for `esphome.rid_watch_frame` in **Developer tools → Events** to verify reception.
+4. After selecting the receiver in Rid Watch, check the drone count. With a single healthy receiver and no detections it reads **0**. **Unavailable** means Rid Watch has not received a healthy reply from any selected receiver.
 
-The event carries `version` (`1`), `receiver`, `transport`, `source_mac`, `channel`, `rssi` in dBm, and `payload_hex`. All values are strings. For `wifi_beacon` and `wifi_nan`, the payload starts with the Remote ID message counter followed by the message pack. For `fr_beacon`, it starts with the French TLV data after the vendor header.
+Rid Watch keeps one native `rid_watch_read_frames` request open per selected receiver. The ESP32 replies as soon as frames are available, or after five seconds with an empty batch while idle. Each reply carries up to four frames from a 16-frame queue. The integration uses each frame's age at transmission to expire detections. Frames can be lost when the queue fills or the connection drops. The integration resumes reading automatically when ESPHome reconnects.
 
 Change `rid_wifi_country` and `rid_wifi_channels` together if you use the receiver outside France. Set `rid_wifi_channels: "6"` to monitor that channel continuously.
 
@@ -56,6 +51,6 @@ Change `rid_wifi_country` and `rid_wifi_channels` together if you use the receiv
 Run the Home Assistant tests and native receiver tests with Python 3.14 and a C++17 compiler (`c++`).
 
 ```sh
-python -m pip install pytest-homeassistant==2026.12.1
+python -m pip install pytest-homeassistant==2026.12.1 aioesphomeapi==46.30.0
 python -m pytest -p no:respx -o asyncio_mode=auto -o asyncio_default_fixture_loop_scope=function
 ```

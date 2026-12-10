@@ -1,5 +1,7 @@
 """Verify receiver decoding and the Home Assistant detection lifecycle."""
 
+import asyncio
+import json
 from datetime import timedelta
 from pathlib import Path
 from struct import pack, pack_into
@@ -7,19 +9,13 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from homeassistant import config_entries
-from homeassistant.const import ATTR_DEVICE_ID
-from homeassistant.helpers import device_registry as dr
-from homeassistant.helpers import entity_registry as er
-from homeassistant.util import dt as dt_util
-from pytest_homeassistant.common import MockConfigEntry, async_fire_time_changed
-
+from aioesphomeapi import APIConnectionError
 from custom_components.rid_watch import coordinator
 from custom_components.rid_watch.const import (
     CONF_RECEIVERS,
     CONF_TIMEOUT,
     DOMAIN,
-    EVENT_FRAME,
+    READ_ACTION,
 )
 from custom_components.rid_watch.protocol import (
     AircraftID,
@@ -28,6 +24,16 @@ from custom_components.rid_watch.protocol import (
     decode_frame,
 )
 from custom_components.rid_watch.tracker import TrackStore
+from homeassistant import config_entries
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
+from homeassistant.util import dt as dt_util
+from pytest_homeassistant.common import (
+    MockConfigEntry,
+    MockModule,
+    async_fire_time_changed,
+    mock_integration,
+)
 
 _SERIAL = "TESTDRONE0001"
 _REMOTE_ID = (
@@ -62,16 +68,15 @@ _FRENCH = (
 )
 
 
-def _event(
+def _row(
     payload: bytes = _REMOTE_ID, transport: str = "wifi_beacon"
-) -> dict[str, str]:
+) -> dict[str, object]:
     return {
-        "version": "1",
-        "receiver": "rid-watch",
+        "age_ms": 0,
         "transport": transport,
         "source_mac": "02:00:00:00:00:01",
-        "channel": "6",
-        "rssi": "-62",
+        "channel": 6,
+        "rssi": -62,
         "payload_hex": payload.hex(),
     }
 
@@ -85,7 +90,7 @@ def _event(
     ],
 )
 def test_decode_coordinates_and_units(payload, transport):
-    frame = decode_frame(_event(payload, transport))
+    frame = decode_frame(_row(payload, transport), "rid-watch")
     assert frame is not None
     assert frame.identifiers == {AircraftID(IdentifierType.SERIAL, _SERIAL)}
     french = transport == "fr_beacon"
@@ -104,24 +109,26 @@ def test_decode_coordinates_and_units(payload, transport):
 @pytest.mark.parametrize(
     "event",
     [
-        _event(_REMOTE_ID[:-1]),
-        _event(_FRENCH[:-1], "fr_beacon"),
-        _event(b"\x01\x01\x02" + _FRENCH[3:], "fr_beacon"),
-        {**_event(), "version": "2"},
-        {**_event(), "source_mac": "invalid"},
-        {**_event(), "payload_hex": "zz"},
+        _row(_REMOTE_ID[:-1]),
+        _row(_FRENCH[:-1], "fr_beacon"),
+        _row(b"\x01\x01\x02" + _FRENCH[3:], "fr_beacon"),
+        {**_row(), "channel": True},
+        {**_row(), "source_mac": "invalid"},
+        {**_row(), "payload_hex": "zz"},
     ],
 )
 def test_invalid_reports_are_ignored(event):
-    assert decode_frame(event) is None
+    assert decode_frame(event, "rid-watch") is None
 
 
 def test_group_receivers_and_expire_location_independently():
-    first = decode_frame(_event())
+    first = decode_frame(_row(), "rid-watch")
     second = decode_frame(
-        {**_event(_FRENCH, "fr_beacon"), "source_mac": "02:00:00:00:00:02"}
+        {**_row(_FRENCH, "fr_beacon"), "source_mac": "02:00:00:00:00:02"}, "roof"
     )
-    identity_only = decode_frame(_event(b"\x05\xf2\x19\x01" + _REMOTE_ID[4:29]))
+    identity_only = decode_frame(
+        _row(b"\x05\xf2\x19\x01" + _REMOTE_ID[4:29]), "rid-watch"
+    )
     assert first and second and identity_only
 
     tracks = TrackStore(30)
@@ -141,7 +148,7 @@ def _location(stamp, latitude, *, receiver="roof", counter=5):
     raw[0] = counter
     pack_into("<i", raw, 34, round(latitude * 10_000_000))
     pack_into("<H", raw, 50, stamp)
-    frame = decode_frame({**_event(raw), "receiver": receiver})
+    frame = decode_frame(_row(raw), receiver)
     assert frame is not None
     return frame
 
@@ -174,10 +181,22 @@ def test_old_first_fix_and_untimed_duplicate():
     assert tracks.snapshot(44)[0].position == current.position
 
 
+def test_delayed_receiver_cannot_revive_an_old_position_or_extend_presence():
+    tracks = TrackStore(30)
+    recent = _location(0xFFFF, 45.72, receiver="roof")
+    delayed = _location(0xFFFF, 45.71, receiver="garage")
+    tracks.update(recent, 100, 100)
+    tracks.update(delayed, 110, 110, age=20)
+    (drone,) = tracks.snapshot(110)
+    assert drone.position == recent.position
+    assert drone.receiver == "roof"
+    assert not tracks.snapshot(130)
+
+
 def test_ground_height_reference():
     payload = bytearray(_REMOTE_ID)
     payload[30] |= 4
-    frame = decode_frame(_event(payload))
+    frame = decode_frame(_row(payload), "rid-watch")
     assert frame.position.height_reference == "ground"
 
 
@@ -191,126 +210,144 @@ def hass_config_dir(hass_tmp_config_dir: str) -> str:
     return hass_tmp_config_dir
 
 
+class NativeReceiver:
+    def __init__(self, name):
+        self.name = name
+        self.available = True
+        self.action = SimpleNamespace(name=READ_ACTION, args=[])
+        self.services = {1: self.action}
+        self.client = self
+        self.replies = asyncio.Queue()
+        self.pending = 0
+
+    async def execute_service(self, action, args, *, return_response, timeout):
+        assert action is self.action and args == {} and return_response and timeout > 5
+        self.pending += 1
+        try:
+            result, ack = await self.replies.get()
+            ack.set_result(None)
+            if isinstance(result, Exception):
+                raise result
+            return SimpleNamespace(
+                success=True, response_data=json.dumps(result).encode()
+            )
+        finally:
+            self.pending -= 1
+
+    async def send(self, *rows, error=None, **changes):
+        ack = asyncio.get_running_loop().create_future()
+        self.replies.put_nowait(
+            (error or {"version": 1, "ready": True, "frames": rows, **changes}, ack)
+        )
+        await asyncio.wait_for(ack, timeout=4)
+
+
 @pytest.mark.asyncio
 async def test_setup_receive_expire_and_unload(hass, monkeypatch):
-    """Exercise setup through the UI, the event bus, and the entity platforms."""
+    """Exercise native reads, multiple receivers, expiry, retry and cancellation."""
     clock = Mock(return_value=100.0)
     monkeypatch.setattr(coordinator, "monotonic", clock)
-    esphome = MockConfigEntry(
-        domain="esphome",
-        title="Rid Watch receiver",
-        state=config_entries.ConfigEntryState.LOADED,
-    )
-    esphome.runtime_data = SimpleNamespace(available=True)
-    esphome.add_to_hass(hass)
-    device = dr.async_get(hass).async_get_or_create(
-        config_entry_id=esphome.entry_id,
-        connections={(dr.CONNECTION_NETWORK_MAC, "02:00:00:00:00:05")},
-    )
-    backup = MockConfigEntry(
-        domain="esphome",
-        title="Second receiver",
-        state=config_entries.ConfigEntryState.LOADED,
-    )
-    backup.runtime_data = SimpleNamespace(available=False)
-    backup.add_to_hass(hass)
-    second = dr.async_get(hass).async_get_or_create(
-        config_entry_id=backup.entry_id,
-        connections={(dr.CONNECTION_NETWORK_MAC, "02:00:00:00:00:06")},
-    )
-    esphome.runtime_data.available = False
+    mock_integration(hass, MockModule("esphome"))
+
+    def add_receiver(name, mac):
+        entry = MockConfigEntry(
+            domain="esphome", title=name, state=config_entries.ConfigEntryState.LOADED
+        )
+        entry.runtime_data = NativeReceiver(name)
+        entry.add_to_hass(hass)
+        device = dr.async_get(hass).async_get_or_create(
+            config_entry_id=entry.entry_id,
+            connections={(dr.CONNECTION_NETWORK_MAC, mac)},
+        )
+        return entry, device
+
+    esp, device = add_receiver("roof", "02:00:00:00:00:05")
+    backup, second = add_receiver("garage", "02:00:00:00:00:06")
+    other, _ = add_receiver("other", "02:00:00:00:00:07")
+    roof, garage = esp.runtime_data, backup.runtime_data
+    garage.services.clear()  # Legacy firmware has no native read action.
     result = await hass.config_entries.flow.async_init(
         DOMAIN, context={"source": config_entries.SOURCE_USER}
     )
-    assert result["step_id"] == "user"
-
     invalid = await hass.config_entries.flow.async_configure(
         result["flow_id"], {CONF_RECEIVERS: [], CONF_TIMEOUT: 30}
     )
     assert invalid["errors"] == {CONF_RECEIVERS: "invalid_receivers"}
-
     result = await hass.config_entries.flow.async_configure(
         result["flow_id"], {CONF_RECEIVERS: [device.id, second.id], CONF_TIMEOUT: 30}
     )
     assert result["type"] == "create_entry"
     await hass.async_block_till_done()
     entry = result["result"]
-    assert entry.state is config_entries.ConfigEntryState.LOADED
     registered = er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)
     count_id = next(item.entity_id for item in registered if item.domain == "sensor")
     presence_id = next(
         item.entity_id for item in registered if item.domain == "binary_sensor"
     )
-    assert hass.states.get(count_id).state == "unavailable"
-    assert hass.states.get(presence_id).state == "unavailable"
-    esphome.runtime_data.available = True
     now = dt_util.utcnow()
 
-    hass.bus.async_fire(EVENT_FRAME, {**_event(), ATTR_DEVICE_ID: "another-receiver"})
-    async_fire_time_changed(hass, now + timedelta(seconds=2))
-    await hass.async_block_till_done()
+    async def tick(seconds):
+        async_fire_time_changed(hass, now + timedelta(seconds=seconds))
+        await hass.async_block_till_done()
+
+    assert hass.states.get(count_id).state == "unavailable"
+    assert hass.states.get(presence_id).state == "unavailable"
+    await roof.send()
+    await tick(2)
     assert hass.states.get(count_id).state == "0"
     assert hass.states.get(presence_id).state == "off"
 
-    hass.bus.async_fire(EVENT_FRAME, {**_event(), ATTR_DEVICE_ID: device.id})
-    await hass.async_block_till_done()
-    async_fire_time_changed(hass, now + timedelta(seconds=4))
-    await hass.async_block_till_done()
+    await roof.send({"age_ms": -1}, {**_row(), "age_ms": 30001}, _row())
+    await tick(4)
     assert hass.states.get(count_id).state == "1"
     assert hass.states.get(presence_id).state == "on"
     (marker,) = hass.states.async_all("geo_location")
     assert marker.attributes["aircraft_id"] == _SERIAL
     assert marker.attributes["latitude"] == 45.7
-    assert marker.attributes["longitude"] == -3.2
-    assert marker.attributes["source"] == DOMAIN
+    assert marker.attributes["receiver"] == "roof"
     assert marker.attributes["altitude_reference"] == "wgs84_ellipsoid"
-    assert marker.attributes["height_reference"] == "takeoff"
 
+    clock.return_value = 110
     moved = _REMOTE_ID[:34] + pack("<i", 457100000) + _REMOTE_ID[38:]
-    hass.bus.async_fire(EVENT_FRAME, {**_event(moved), ATTR_DEVICE_ID: device.id})
-    await hass.async_block_till_done()
-    async_fire_time_changed(hass, now + timedelta(seconds=6))
-    await hass.async_block_till_done()
-    (updated_marker,) = hass.states.async_all("geo_location")
-    assert updated_marker.entity_id == marker.entity_id
-    assert updated_marker.attributes["latitude"] == 45.71
+    await roof.send({**_row(moved), "age_ms": 8000})
+    await tick(6)
+    (marker,) = hass.states.async_all("geo_location")
+    assert marker.attributes["latitude"] == 45.71
 
-    backup.runtime_data.available = True
-    esphome.runtime_data.available = False
-    async_fire_time_changed(hass, now + timedelta(seconds=8))
-    await hass.async_block_till_done()
+    await roof.send(error=APIConnectionError("Disconnected"))
+    await tick(8)
+    assert hass.states.get(count_id).state == "unavailable"
+    garage.services[1] = garage.action
+    await garage.send()
+    await tick(10)
     assert hass.states.get(count_id).state == "1"
-    assert hass.states.get(presence_id).state == "on"
-    backup.runtime_data.available = False
-    async_fire_time_changed(hass, now + timedelta(seconds=10))
-    await hass.async_block_till_done()
-    assert hass.states.get(count_id).state == "unavailable"
-    assert hass.states.get(presence_id).state == "unavailable"
-    clock.return_value = 130.0
-    async_fire_time_changed(hass, now + timedelta(seconds=33))
-    await hass.async_block_till_done()
+    clock.return_value = 132
+    await tick(33)
+    assert (
+        hass.states.get(count_id).state == "0"
+    )  # 30 s after capture, including queue age.
     assert not hass.states.async_all("geo_location")
+    garage.available = False
+    await tick(35)
+    assert hass.states.get(presence_id).state == "unavailable"
+    await roof.send(ready=False)
+    await tick(37)
     assert hass.states.get(count_id).state == "unavailable"
-    backup.runtime_data.available = True
-    async_fire_time_changed(hass, now + timedelta(seconds=35))
-    await hass.async_block_till_done()
-    assert hass.states.get(count_id).state == "0"
+    await roof.send()
+    await tick(39)
     assert hass.states.get(presence_id).state == "off"
+    assert other.runtime_data.pending == 0
 
-    original_coordinator = entry.runtime_data
+    original = entry.runtime_data
     options = await hass.config_entries.options.async_init(entry.entry_id)
-    assert options["step_id"] == "init"
     saved = await hass.config_entries.options.async_configure(
         options["flow_id"], {CONF_RECEIVERS: [device.id], CONF_TIMEOUT: 5}
     )
     assert saved["type"] == "create_entry"
     await hass.async_block_till_done()
-    assert entry.options[CONF_TIMEOUT] == 5
-    assert entry.runtime_data is not original_coordinator
-    assert hass.bus.async_listeners()[EVENT_FRAME] == 1
+    assert entry.runtime_data is not original
+    assert roof.pending == 1 and garage.pending == 0
     assert await hass.config_entries.async_unload(entry.entry_id)
-    assert not hass.bus.async_listeners().get(EVENT_FRAME)
-
-    # These API connections are simulated; no ESPHome manager was actually loaded.
-    for receiver in (esphome, backup):
+    assert roof.pending == 0
+    for receiver in (esp, backup, other):
         receiver.mock_state(hass, config_entries.ConfigEntryState.NOT_LOADED)

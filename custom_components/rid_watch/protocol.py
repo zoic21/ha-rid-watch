@@ -61,12 +61,8 @@ class Frame:
     counter: int | None
 
 
-def decode_frame(data: Mapping[str, object]) -> Frame | None:
-    """Validate the ESPHome event and decode its aircraft data."""
-    if data.get("version") != "1":
-        return None
-
-    receiver = data.get("receiver")
+def decode_frame(data: Mapping[str, object], receiver: str) -> Frame | None:
+    """Decode one frame read from a selected ESPHome receiver."""
     transport = data.get("transport")
     source_mac = data.get("source_mac")
     channel = data.get("channel")
@@ -78,24 +74,16 @@ def decode_frame(data: Mapping[str, object]) -> Frame | None:
         or not isinstance(transport, str)
         or not isinstance(source_mac, str)
         or not _MAC.fullmatch(source_mac)
-        or not isinstance(channel, str)
-        or not 1 <= len(channel) <= 2
-        or not isinstance(rssi, str)
-        or not 1 <= len(rssi) <= 4
+        or type(channel) is not int
+        or not 1 <= channel <= 13
+        or type(rssi) is not int
+        or not -128 <= rssi <= 0
         or not isinstance(payload_hex, str)
         or not 2 <= len(payload_hex) <= 510
         or len(payload_hex) % 2
         or not _HEX.fullmatch(payload_hex)
     ):
         return None
-    try:
-        channel_number = int(channel)
-        rssi_dbm = int(rssi)
-    except ValueError:
-        return None
-    if not 1 <= channel_number <= 13 or not -128 <= rssi_dbm <= 0:
-        return None
-
     payload = bytes.fromhex(payload_hex)
     if transport in ("wifi_beacon", "wifi_nan"):
         identifiers, position = _decode_message_pack(payload)
@@ -109,8 +97,8 @@ def decode_frame(data: Mapping[str, object]) -> Frame | None:
         receiver,
         transport,
         source_mac.lower(),
-        channel_number,
-        rssi_dbm,
+        channel,
+        rssi,
         frozenset(identifiers),
         position,
         payload[0] if transport != "fr_beacon" else None,
