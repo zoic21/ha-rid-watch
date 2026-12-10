@@ -1,7 +1,7 @@
 """Sensor for the number of active aircraft."""
 
 from homeassistant.components.sensor import SensorEntity
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .coordinator import RidWatchConfigEntry, RidWatchCoordinator
@@ -21,14 +21,10 @@ class DroneCount(RidWatchEntity, SensorEntity):
     """Number of distinct aircraft received within the expiry delay."""
 
     _attr_icon = "mdi:drone"
-    _attr_native_value = 0
 
     def __init__(self, coordinator: RidWatchCoordinator) -> None:
         super().__init__(coordinator, "drone_count")
 
-    @callback
-    def _handle_coordinator_update(self) -> None:
-        count = len(self.coordinator.data)
-        if count != self._attr_native_value:
-            self._attr_native_value = count
-            self.async_write_ha_state()
+    @property
+    def native_value(self) -> int:
+        return len(self.coordinator.data)

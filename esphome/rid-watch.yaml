@@ -10,6 +10,7 @@ esphome:
   friendly_name: Rid Watch
   min_version: 2026.11.2
   includes:
+    - rid_watch_parser.h
     - rid_watch_receiver.h
   on_boot:
     priority: -100
