@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 from struct import pack, pack_into
@@ -9,7 +10,12 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from aioesphomeapi import APIConnectionError
+from aioesphomeapi import APIConnectionError, SupportsResponseType
+from homeassistant import config_entries
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
+from homeassistant.util import dt as dt_util
+
 from custom_components.rid_watch import coordinator
 from custom_components.rid_watch.const import (
     CONF_RECEIVERS,
@@ -24,16 +30,24 @@ from custom_components.rid_watch.protocol import (
     decode_frame,
 )
 from custom_components.rid_watch.tracker import TrackStore
-from homeassistant import config_entries
-from homeassistant.helpers import device_registry as dr
-from homeassistant.helpers import entity_registry as er
-from homeassistant.util import dt as dt_util
-from pytest_homeassistant.common import (
-    MockConfigEntry,
-    MockModule,
-    async_fire_time_changed,
-    mock_integration,
-)
+
+try:
+    from pytest_homeassistant.common import (
+        MockConfigEntry,
+        MockModule,
+        async_fire_time_changed,
+        mock_integration,
+    )
+except (
+    ModuleNotFoundError
+):  # The minimum supported HA release uses the earlier test package.
+    from pytest_homeassistant_custom_component.common import (
+        MockConfigEntry,
+        MockModule,
+        async_fire_time_changed,
+        mock_integration,
+    )
+
 
 _SERIAL = "TESTDRONE0001"
 _REMOTE_ID = (
@@ -193,6 +207,51 @@ def test_delayed_receiver_cannot_revive_an_old_position_or_extend_presence():
     assert not tracks.snapshot(130)
 
 
+@pytest.mark.parametrize("old_report_first", [False, True])
+def test_late_reports_do_not_reclaim_a_reused_mac(old_report_first):
+    tracks = TrackStore(30)
+    first = _location(0xFFFF, 45.7)
+    second = replace(
+        _location(0xFFFF, 45.8),
+        position=None,
+        identifiers=frozenset({AircraftID(IdentifierType.SERIAL, "SECOND")}),
+    )
+    if old_report_first:
+        tracks.update(first, 100, 100)
+    tracks.update(second, 105, 105)
+    tracks.update(replace(first, receiver="garage"), 106, 106, age=6)
+    # A late anonymous position predating the handover must not move either drone.
+    late = replace(_location(0xFFFF, 45.6), identifiers=frozenset())
+    tracks.update(late, 107, 107, age=5)
+    drones = {d.identifier.value: d for d in tracks.snapshot(107)}
+    assert drones["SECOND"].position == second.position
+    assert drones[_SERIAL].position == first.position
+    current = replace(_location(0xFFFF, 45.81), identifiers=frozenset())
+    tracks.update(current, 108, 108)
+    drones = {d.identifier.value: d for d in tracks.snapshot(108)}
+    assert drones["SECOND"].position == current.position
+    assert drones[_SERIAL].position == first.position
+
+
+def test_signal_refresh_and_immediate_position_updates():
+    tracks = TrackStore(60)
+    original = _location(0xFFFF, 45.7)
+    tracks.update(original, 100, 100)
+    assert tracks.snapshot(100)[0].rssi == original.rssi
+    for tick in range(101, 130):
+        tracks.update(replace(original, rssi=-50 - tick % 2), tick, tick)
+        assert tracks.snapshot(tick)[0].rssi == original.rssi
+    # The latest signal is eventually published even if no more frames arrive.
+    assert tracks.snapshot(130)[0].rssi == -51
+    moved = replace(_location(0xFFFF, 45.8), rssi=-68)
+    tracks.update(moved, 131, 131)
+    (detection,) = tracks.snapshot(131)
+    assert detection.position == moved.position and detection.rssi == -68
+    tracks.update(replace(moved, receiver="garage", rssi=-60), 132, 132)
+    (detection,) = tracks.snapshot(132)
+    assert detection.receiver == "garage" and detection.rssi == -60
+
+
 def test_ground_height_reference():
     payload = bytearray(_REMOTE_ID)
     payload[30] |= 4
@@ -214,7 +273,9 @@ class NativeReceiver:
     def __init__(self, name):
         self.name = name
         self.available = True
-        self.action = SimpleNamespace(name=READ_ACTION, args=[])
+        self.action = SimpleNamespace(
+            name=READ_ACTION, args=[], supports_response=SupportsResponseType.ONLY
+        )
         self.services = {1: self.action}
         self.client = self
         self.replies = asyncio.Queue()
@@ -243,7 +304,9 @@ class NativeReceiver:
 
 
 @pytest.mark.asyncio
-async def test_setup_receive_expire_and_unload(hass, monkeypatch):
+async def test_setup_receive_expire_and_unload(
+    hass, monkeypatch, enable_custom_integrations
+):
     """Exercise native reads, multiple receivers, expiry, retry and cancellation."""
     clock = Mock(return_value=100.0)
     monkeypatch.setattr(coordinator, "monotonic", clock)
@@ -263,7 +326,7 @@ async def test_setup_receive_expire_and_unload(hass, monkeypatch):
 
     esp, device = add_receiver("roof", "02:00:00:00:00:05")
     backup, second = add_receiver("garage", "02:00:00:00:00:06")
-    other, _ = add_receiver("other", "02:00:00:00:00:07")
+    other, other_device = add_receiver("other", "02:00:00:00:00:07")
     roof, garage = esp.runtime_data, backup.runtime_data
     garage.services.clear()  # Legacy firmware has no native read action.
     result = await hass.config_entries.flow.async_init(
@@ -273,6 +336,12 @@ async def test_setup_receive_expire_and_unload(hass, monkeypatch):
         result["flow_id"], {CONF_RECEIVERS: [], CONF_TIMEOUT: 30}
     )
     assert invalid["errors"] == {CONF_RECEIVERS: "invalid_receivers"}
+    selection = {CONF_RECEIVERS: [device.id, second.id], CONF_TIMEOUT: 30}
+    invalid = await hass.config_entries.flow.async_configure(
+        result["flow_id"], selection
+    )
+    assert invalid["errors"] == {CONF_RECEIVERS: "missing_receiver_firmware"}
+    garage.available = False  # A known device can be configured while offline.
     result = await hass.config_entries.flow.async_configure(
         result["flow_id"], {CONF_RECEIVERS: [device.id, second.id], CONF_TIMEOUT: 30}
     )
@@ -317,6 +386,7 @@ async def test_setup_receive_expire_and_unload(hass, monkeypatch):
     await roof.send(error=APIConnectionError("Disconnected"))
     await tick(8)
     assert hass.states.get(count_id).state == "unavailable"
+    garage.available = True
     garage.services[1] = garage.action
     await garage.send()
     await tick(10)
@@ -340,6 +410,11 @@ async def test_setup_receive_expire_and_unload(hass, monkeypatch):
 
     original = entry.runtime_data
     options = await hass.config_entries.options.async_init(entry.entry_id)
+    other.runtime_data.action.supports_response = SupportsResponseType.NONE
+    invalid = await hass.config_entries.options.async_configure(
+        options["flow_id"], {CONF_RECEIVERS: [other_device.id], CONF_TIMEOUT: 5}
+    )
+    assert invalid["errors"] == {CONF_RECEIVERS: "missing_receiver_firmware"}
     saved = await hass.config_entries.options.async_configure(
         options["flow_id"], {CONF_RECEIVERS: [device.id], CONF_TIMEOUT: 5}
     )

@@ -22,7 +22,12 @@ from .const import (
     MAX_TIMEOUT,
     MIN_TIMEOUT,
 )
-from .coordinator import RidWatchConfigEntry, receiver_entries
+from .coordinator import (
+    RidWatchConfigEntry,
+    connected_receiver,
+    read_action,
+    receiver_entries,
+)
 
 _ESPHOME_DOMAIN = "esphome"
 _SCHEMA = vol.Schema(
@@ -46,10 +51,15 @@ _SCHEMA = vol.Schema(
 @callback
 def _receiver_errors(hass: HomeAssistant, device_ids: list[str]) -> dict[str, str]:
     """Validate device selection against the actual device registry."""
-    if not device_ids or not all(
-        any(receiver_entries(hass, device_id)) for device_id in device_ids
-    ):
+    if not device_ids:
         return {CONF_RECEIVERS: "invalid_receivers"}
+    for device_id in device_ids:
+        entries = list(receiver_entries(hass, device_id))
+        if not entries:
+            return {CONF_RECEIVERS: "invalid_receivers"}
+        runtime = connected_receiver(entries)
+        if runtime is not None and read_action(runtime) is None:
+            return {CONF_RECEIVERS: "missing_receiver_firmware"}
     return {}
 
 

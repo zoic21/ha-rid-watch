@@ -14,7 +14,8 @@
       }
     },
     "error": {
-      "invalid_receivers": "Select at least one main ESPHome receiver device."
+      "invalid_receivers": "Select at least one main ESPHome receiver device.",
+      "missing_receiver_firmware": "A selected ESPHome device is online but does not provide the Rid Watch read action. Flash the Rid Watch firmware or remove that device from the selection."
     },
     "abort": {
       "already_configured": "Rid Watch is already configured."
@@ -34,7 +35,8 @@
       }
     },
     "error": {
-      "invalid_receivers": "Select at least one main ESPHome receiver device."
+      "invalid_receivers": "Select at least one main ESPHome receiver device.",
+      "missing_receiver_firmware": "A selected ESPHome device is online but does not provide the Rid Watch read action. Flash the Rid Watch firmware or remove that device from the selection."
     }
   },
   "entity": {

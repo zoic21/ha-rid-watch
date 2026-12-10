@@ -6,6 +6,8 @@ The ESP32 receiver forwards Wi-Fi Beacon, Wi-Fi NAN, and French electronic ident
 
 ## Home Assistant integration
 
+Requires Home Assistant 2026.1.0 or newer.
+
 1. In HACS, add `https://github.com/zoic21/ha-rid-watch` as a custom repository of type **Integration**. Download Rid Watch and restart Home Assistant.
 2. Set up at least one receiver as described below and add it to the ESPHome integration.
 3. Go to **Settings → Devices & services → Add integration → Rid Watch**. Select the ESPHome receivers and enter the detection timeout (30 seconds by default).
@@ -18,7 +20,7 @@ geo_location_sources:
   - rid_watch
 ```
 
-Map markers show each drone's last available position, altitude, height, speed, course, and receiver signal when provided. A marker disappears when its position expires. A drone can still count as detected while its identification messages are being received. Reports from several receivers are grouped by aircraft identifier when available and by transmitter address otherwise.
+Map markers show each drone's last available position, altitude, height, speed, course, and receiver signal when provided. When only the signal strength changes, the marker refreshes at most once every 30 seconds. Movement and other telemetry changes appear on the next one-second update. A marker disappears when its position expires. A drone can still count as detected while its identification messages are being received. Reports from several receivers are grouped by aircraft identifier when available and by transmitter address otherwise.
 
 Timestamped OpenDroneID positions expire from the time of measurement. Duplicate or delayed measurements do not move the marker back or renew it. For messages without a usable timestamp, Rid Watch uses reception time. The French format has no message counter or timestamp to distinguish repeated transmissions.
 

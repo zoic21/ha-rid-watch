@@ -5,12 +5,12 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from datetime import datetime, timedelta
 from time import monotonic, time
 from typing import TYPE_CHECKING
 
-from aioesphomeapi import APIConnectionError
+from aioesphomeapi import APIConnectionError, SupportsResponseType, UserService
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
@@ -44,6 +44,29 @@ def receiver_entries(hass: HomeAssistant, device_id: str) -> Iterator[ConfigEntr
             yield entry
 
 
+def connected_receiver(entries: Iterable[ConfigEntry]) -> RuntimeEntryData | None:
+    """Get the current connection for a selected ESPHome device."""
+    for entry in entries:
+        if entry.state is ConfigEntryState.LOADED and entry.runtime_data.available:
+            return entry.runtime_data
+    return None
+
+
+def read_action(runtime: RuntimeEntryData) -> UserService | None:
+    """Find the native, argument-free action that returns a frame batch."""
+    return next(
+        (
+            service
+            for service in runtime.services.values()
+            if service.name == READ_ACTION
+            and not service.args
+            and service.supports_response
+            in (SupportsResponseType.ONLY, SupportsResponseType.OPTIONAL)
+        ),
+        None,
+    )
+
+
 class RidWatchCoordinator(DataUpdateCoordinator[tuple[Detection, ...]]):
     """Listen to selected receivers and publish snapshots once per second."""
 
@@ -61,10 +84,7 @@ class RidWatchCoordinator(DataUpdateCoordinator[tuple[Detection, ...]]):
         self.receivers_online = False
 
     def _connected_receiver(self, device_id: str) -> RuntimeEntryData | None:
-        for entry in receiver_entries(self.hass, device_id):
-            if entry.state is ConfigEntryState.LOADED and entry.runtime_data.available:
-                return entry.runtime_data
-        return None
+        return connected_receiver(receiver_entries(self.hass, device_id))
 
     @callback
     def async_start(self) -> None:
@@ -86,14 +106,7 @@ class RidWatchCoordinator(DataUpdateCoordinator[tuple[Detection, ...]]):
         while True:
             runtime = self._connected_receiver(device_id)
             if runtime is not None:
-                action = next(
-                    (
-                        service
-                        for service in runtime.services.values()
-                        if service.name == READ_ACTION and not service.args
-                    ),
-                    None,
-                )
+                action = read_action(runtime)
                 if action is not None:
                     try:
                         response = await runtime.client.execute_service(

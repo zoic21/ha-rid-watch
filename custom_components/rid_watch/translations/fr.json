@@ -14,7 +14,8 @@
       }
     },
     "error": {
-      "invalid_receivers": "Sélectionnez au moins un appareil principal ESPHome."
+      "invalid_receivers": "Sélectionnez au moins un appareil principal ESPHome.",
+      "missing_receiver_firmware": "Un appareil ESPHome sélectionné est en ligne mais ne propose pas l’action de lecture Rid Watch. Installez le firmware Rid Watch sur cet appareil ou retirez-le de la sélection."
     },
     "abort": {
       "already_configured": "Rid Watch est déjà configuré."
@@ -34,7 +35,8 @@
       }
     },
     "error": {
-      "invalid_receivers": "Sélectionnez au moins un appareil principal ESPHome."
+      "invalid_receivers": "Sélectionnez au moins un appareil principal ESPHome.",
+      "missing_receiver_firmware": "Un appareil ESPHome sélectionné est en ligne mais ne propose pas l’action de lecture Rid Watch. Installez le firmware Rid Watch sur cet appareil ou retirez-le de la sélection."
     }
   },
   "entity": {
