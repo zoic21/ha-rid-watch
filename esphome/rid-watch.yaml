@@ -1,0 +1,61 @@
+substitutions:
+  device_name: rid-watch
+  # Prioritize channel 6 while scanning the rest of the 2.4 GHz band.
+  rid_wifi_channels: "6, 1, 11, 6, 2, 3, 6, 4, 5, 6, 7, 8, 6, 9, 10, 6, 12, 13"
+  rid_wifi_dwell_ms: "200"
+  rid_wifi_country: FR
+
+esphome:
+  name: ${device_name}
+  friendly_name: Rid Watch
+  min_version: 2026.11.2
+  includes:
+    - rid_watch_receiver.h
+  on_boot:
+    priority: -100
+    then:
+      - lambda: |-
+          static constexpr uint8_t channels[] = {${rid_wifi_channels}};
+          rid_watch::receiver.start(channels, ${rid_wifi_dwell_ms}, "${rid_wifi_country}");
+
+esp32:
+  variant: ESP32S3
+  flash_size: 16MB
+  framework:
+    type: esp-idf
+    advanced:
+      include_builtin_idf_components:
+        - esp_wifi
+        - wpa_supplicant
+    sdkconfig_options:
+      # ESPHome usually removes the Wi-Fi driver from Ethernet-only builds.
+      CONFIG_ESP_WIFI_ENABLED: "y"
+
+# Waveshare ESP32-S3-ETH PoE
+ethernet:
+  type: W5500
+  clk_pin: GPIO13
+  mosi_pin: GPIO11
+  miso_pin: GPIO12
+  cs_pin: GPIO14
+  interrupt_pin: GPIO10
+  reset_pin: GPIO9
+
+logger:
+
+api:
+  id: rid_api
+  homeassistant_services: true
+  reboot_timeout: 0s
+  encryption:
+    key: !secret rid_watch_api_key
+
+ota:
+  - platform: esphome
+    encryption:
+
+interval:
+  - interval: 25ms
+    then:
+      - lambda: |-
+          rid_watch::receiver.poll(id(rid_api).is_connected_with_state_subscription());
