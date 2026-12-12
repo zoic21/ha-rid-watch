@@ -185,12 +185,14 @@ class TrackStore:
         received = now - age
         mac = frame.source_mac
         owner = next((t for t in self._tracks.values() if mac in t.sources), None)
-        if (
-            owner is not None
-            and received < owner.sources[mac].claimed_at
-            and not frame.identifiers
-        ):
-            return  # An anonymous position from before a handover has no reliable owner.
+        if owner is not None:
+            source = owner.sources[mac]
+            if now - source.last_seen >= self._timeout:
+                # Another active address must not keep this MAC reserved.
+                del owner.sources[mac]
+                owner = None
+            elif received < source.claimed_at and not frame.identifiers:
+                return  # No reliable owner before the handover.
         track = self._select_track(frame, received, owner)
         self._update_source(track, owner, frame, received)
         for identifier in sorted(frame.identifiers):

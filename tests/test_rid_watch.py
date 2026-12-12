@@ -258,6 +258,25 @@ def test_delayed_new_identity_takes_priority_over_anonymous_observations():
     assert drones[_SERIAL].position is None
 
 
+def test_active_aircraft_does_not_keep_its_old_mac_forever():
+    tracks = TrackStore(30)
+    first = _location(0xFFFF, 45.7)
+    moved = replace(_location(0xFFFF, 45.71), source_mac="02:00:00:00:00:02")
+    tracks.update(first, 100, 100)
+    tracks.update(moved, 120, 120)
+    anonymous = replace(_location(0xFFFF, 45.8), identifiers=frozenset())
+    tracks.update(anonymous, 131, 131)
+    second = replace(
+        first,
+        position=None,
+        identifiers=frozenset({AircraftID(IdentifierType.SERIAL, "SECOND")}),
+    )
+    tracks.update(second, 132, 132)
+    drones = {d.identifier.value: d for d in tracks.snapshot(132)}
+    assert drones[_SERIAL].position == moved.position
+    assert drones["SECOND"].position == anonymous.position
+
+
 @pytest.mark.parametrize("published", [False, True])
 def test_merge_keeps_published_marker_and_recent_packs(published):
     tracks = TrackStore(30)
