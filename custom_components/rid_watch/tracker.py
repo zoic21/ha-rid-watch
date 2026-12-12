@@ -1,13 +1,16 @@
 """Group Wi-Fi reports into active aircraft without retaining a flight history."""
 
-from collections import deque
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from itertools import count
 
 from .const import MAX_TRACKS
 from .protocol import AircraftID, Frame, IdentifierType, Position
 
 _RSSI_UPDATE_INTERVAL = 30
+_RADIO_SWITCH_DELAY = 2
+_MAX_UNTIMED = 8
+
+type _PackKey = tuple[str, str, int, Position]
 
 
 @dataclass(frozen=True)
@@ -26,6 +29,8 @@ class Detection:
 @dataclass
 class _Source:
     last_seen: float
+    # Anonymous positions must not block a delayed, explicit change of owner.
+    identified_at: float = float("-inf")
     # Before the first known handover, earlier location-only frames can still match.
     claimed_at: float = float("-inf")
 
@@ -38,13 +43,20 @@ class _Track:
     identifiers: dict[IdentifierType, str] = field(default_factory=dict)
     sources: dict[str, _Source] = field(default_factory=dict)
     position: Position | None = None
+    anonymous_position_mac: str | None = None
     position_time: float = float("-inf")
     last_timestamp_ds: int | None = None
-    recent_untimed: deque[tuple[str, str, int, Position]] = field(
-        default_factory=lambda: deque(maxlen=8)
-    )
+    recent_untimed: dict[_PackKey, float] = field(default_factory=dict)
     published: Detection | None = None
     published_at: float = float("-inf")
+    radio_changed_at: float | None = None
+
+    def remember_pack(self, key: _PackKey, received: float) -> None:
+        """Keep the eight most recent distinct packs by first capture time."""
+        cache = self.recent_untimed
+        cache[key] = min(received, cache.get(key, received))
+        if len(cache) > _MAX_UNTIMED:
+            del cache[min(cache, key=cache.__getitem__)]
 
     def update_position(
         self, frame: Frame, now: float, utc: float, timeout: int
@@ -71,11 +83,19 @@ class _Track:
             key = (frame.source_mac, frame.transport, frame.counter, position)
             if key in self.recent_untimed:
                 return
-            self.recent_untimed.append(key)
+            self.remember_pack(key, now)
 
         if measured_at >= self.position_time:
             self.position = position
+            self.anonymous_position_mac = (
+                None if frame.identifiers else frame.source_mac
+            )
             self.position_time = measured_at
+
+    def shares_id(self, frame: Frame) -> bool:
+        return any(
+            self.identifiers.get(item.kind) == item.value for item in frame.identifiers
+        )
 
     def matches(self, frame: Frame, received: float) -> bool:
         """Recognize the same aircraft across transports or a change of MAC."""
@@ -85,9 +105,7 @@ class _Track:
             for item in frame.identifiers
         ):
             return False
-        if any(
-            self.identifiers.get(item.kind) == item.value for item in frame.identifiers
-        ):
+        if self.shares_id(frame):
             return True
         source = self.sources.get(frame.source_mac)
         return (
@@ -108,29 +126,48 @@ class _Track:
             ]
 
     def snapshot(self, now: float, timeout: int) -> Detection:
-        """Publish movement immediately and sample signal-only changes."""
+        """Publish telemetry immediately, but ignore transient radio changes."""
         kind = min(self.identifiers, default=None)
-        current = Detection(
-            self.key,
-            AircraftID(kind, self.identifiers[kind]) if kind is not None else None,
-            self.position if now - self.position_time < timeout else None,
-            self.frame.receiver,
-            self.frame.transport,
-            self.frame.channel,
-            self.frame.rssi,
+        identifier = (
+            AircraftID(kind, self.identifiers[kind]) if kind is not None else None
         )
+        position = self.position if now - self.position_time < timeout else None
         previous = self.published
-        if current == previous:
-            return current
+        frame = self.frame
         if (
             previous is not None
-            and now - self.published_at < _RSSI_UPDATE_INTERVAL
-            and current.rssi != previous.rssi
-            and replace(current, rssi=previous.rssi) == previous
+            and identifier == previous.identifier
+            and position == previous.position
         ):
-            return previous
-        self.published, self.published_at = current, now
-        return current
+            if (
+                frame.receiver == previous.receiver
+                and frame.transport == previous.transport
+                and frame.channel == previous.channel
+            ):
+                self.radio_changed_at = None
+                if (
+                    frame.rssi == previous.rssi
+                    or now - self.published_at < _RSSI_UPDATE_INTERVAL
+                ):
+                    return previous
+            else:
+                if self.radio_changed_at is None:
+                    self.radio_changed_at = now
+                if now - self.radio_changed_at < _RADIO_SWITCH_DELAY:
+                    return previous
+
+        self.radio_changed_at = None
+        self.published_at = now
+        self.published = Detection(
+            self.key,
+            identifier,
+            position,
+            frame.receiver,
+            frame.transport,
+            frame.channel,
+            frame.rssi,
+        )
+        return self.published
 
 
 class TrackStore:
@@ -154,34 +191,43 @@ class TrackStore:
             and not frame.identifiers
         ):
             return  # An anonymous position from before a handover has no reliable owner.
+        track = self._select_track(frame, received, owner)
+        self._update_source(track, owner, frame, received)
+        for identifier in sorted(frame.identifiers):
+            track.identifiers[identifier.kind] = identifier.value
+        track.update_position(frame, received, utc - age, self._timeout)
+        if received >= track.last_seen:
+            track.frame = frame
+            track.last_seen = received
+
+    def _select_track(
+        self, frame: Frame, received: float, owner: _Track | None
+    ) -> _Track:
+        """Preserve an identified map marker when merging a provisional track."""
+        if owner is not None and not frame.identifiers:
+            return owner
         matches = [
             track for track in self._tracks.values() if track.matches(frame, received)
         ]
-        if matches:
-            track = next(
-                (item for item in matches if frame.source_mac in item.sources),
-                matches[0],
-            )
-        else:
+        if not matches:
             if len(self._tracks) == MAX_TRACKS:
                 oldest = min(self._tracks.values(), key=lambda item: item.last_seen)
                 del self._tracks[oldest.key]
             track = _Track(next(self._keys), frame, received)
             self._tracks[track.key] = track
+            return track
+        if len(matches) == 1:
+            return matches[0]
 
-        if owner is None:
-            track.remember_source(mac, _Source(received))
-        else:
-            source = owner.sources[mac]
-            if owner is track:
-                source.last_seen = max(source.last_seen, received)
-            elif received > source.last_seen:
-                del owner.sources[mac]
-                track.remember_source(mac, _Source(received, claimed_at=received))
-            elif received >= source.claimed_at:
-                # The older owner arrived late. Only the newer sighting is certain.
-                source.claimed_at = source.last_seen
-
+        track = max(
+            matches,
+            key=lambda item: (
+                item.published is not None
+                and item.published.position is not None
+                and item.shares_id(frame),
+                item is owner,
+            ),
+        )
         for duplicate in matches:
             if duplicate is track:
                 continue
@@ -189,12 +235,36 @@ class TrackStore:
             other_serial = duplicate.identifiers.get(IdentifierType.SERIAL)
             if serial is None or other_serial is None or serial == other_serial:
                 self._merge(track, duplicate)
-        for identifier in sorted(frame.identifiers):
-            track.identifiers[identifier.kind] = identifier.value
-        track.update_position(frame, received, utc - age, self._timeout)
-        if received >= track.last_seen:
-            track.frame = frame
-            track.last_seen = received
+        return track
+
+    @staticmethod
+    def _update_source(
+        track: _Track, owner: _Track | None, frame: Frame, received: float
+    ) -> None:
+        """Only explicit identities can transfer a MAC between known aircraft."""
+        mac = frame.source_mac
+        source = track.sources.get(mac)
+        if source is None:
+            source = _Source(received)
+            if owner is not None and mac in owner.sources:
+                old = owner.sources[mac]
+                if received <= old.identified_at:
+                    if received >= old.claimed_at:
+                        old.claimed_at = old.identified_at
+                    return
+                del owner.sources[mac]
+                # A position attributed before the handover arrived is ambiguous.
+                if (
+                    owner.anonymous_position_mac == mac
+                    and owner.position_time >= received
+                ):
+                    owner.position = None
+                    owner.anonymous_position_mac = None
+                source.claimed_at = received
+            track.remember_source(mac, source)
+        source.last_seen = max(source.last_seen, received)
+        if frame.identifiers:
+            source.identified_at = max(source.identified_at, received)
 
     def _merge(self, track: _Track, duplicate: _Track) -> None:
         for kind, value in duplicate.identifiers.items():
@@ -205,15 +275,15 @@ class TrackStore:
             track.position is None or duplicate.position_time > track.position_time
         ):
             track.position = duplicate.position
+            track.anonymous_position_mac = duplicate.anonymous_position_mac
             track.position_time = duplicate.position_time
         if duplicate.last_timestamp_ds is not None and (
             track.last_timestamp_ds is None
             or duplicate.last_timestamp_ds > track.last_timestamp_ds
         ):
             track.last_timestamp_ds = duplicate.last_timestamp_ds
-        for key in duplicate.recent_untimed:
-            if key not in track.recent_untimed:
-                track.recent_untimed.appendleft(key)
+        for key, received in duplicate.recent_untimed.items():
+            track.remember_pack(key, received)
         if duplicate.last_seen > track.last_seen:
             track.last_seen = duplicate.last_seen
             track.frame = duplicate.frame

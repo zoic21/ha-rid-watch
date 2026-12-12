@@ -47,13 +47,20 @@ class DroneLocation(GeolocationEvent):
     _attr_should_poll = False
     _attr_source = DOMAIN
     _attr_unit_of_measurement = UnitOfLength.KILOMETERS
+    _unrecorded_attributes = frozenset(
+        {"latitude", "longitude", "aircraft_id", "friendly_name"}
+    )
 
     def __init__(self, hass: HomeAssistant, detection: Detection) -> None:
         self._home = (hass.config.latitude, hass.config.longitude)
         self._added = False
         self._retired = False
-        self._detection = detection
         self._apply_detection(detection)
+
+    @property
+    def suggested_object_id(self) -> str:
+        """Keep aircraft identifiers out of Recorder's entity IDs."""
+        return f"{DOMAIN}_drone_{self._detection.key}"
 
     def _apply_detection(self, detection: Detection) -> None:
         self._detection = detection

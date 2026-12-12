@@ -12,6 +12,7 @@ from unittest.mock import Mock
 import pytest
 from aioesphomeapi import APIConnectionError, SupportsResponseType
 from homeassistant import config_entries
+from homeassistant.components.recorder.history import get_significant_states
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
@@ -38,6 +39,9 @@ try:
         async_fire_time_changed,
         mock_integration,
     )
+    from pytest_homeassistant.components.recorder.common import (
+        async_wait_recording_done,
+    )
 except (
     ModuleNotFoundError
 ):  # The minimum supported HA release uses the earlier test package.
@@ -47,7 +51,9 @@ except (
         async_fire_time_changed,
         mock_integration,
     )
-
+    from pytest_homeassistant_custom_component.components.recorder.common import (
+        async_wait_recording_done,
+    )
 
 _SERIAL = "TESTDRONE0001"
 _REMOTE_ID = (
@@ -233,6 +239,71 @@ def test_late_reports_do_not_reclaim_a_reused_mac(old_report_first):
     assert drones[_SERIAL].position == first.position
 
 
+def test_delayed_new_identity_takes_priority_over_anonymous_observations():
+    tracks = TrackStore(30)
+    first = _location(0xFFFF, 45.7)
+    second = replace(
+        first,
+        position=None,
+        identifiers=frozenset({AircraftID(IdentifierType.SERIAL, "SECOND")}),
+    )
+    anonymous = replace(_location(0xFFFF, 45.71), identifiers=frozenset())
+    tracks.update(first, 100, 100)
+    tracks.update(anonymous, 106, 106)
+    tracks.update(second, 107, 107, age=2)
+    current = replace(_location(0xFFFF, 45.72), identifiers=frozenset())
+    tracks.update(current, 108, 108)
+    drones = {d.identifier.value: d for d in tracks.snapshot(108)}
+    assert drones["SECOND"].position == current.position
+    assert drones[_SERIAL].position is None
+
+
+@pytest.mark.parametrize("published", [False, True])
+def test_merge_keeps_published_marker_and_recent_packs(published):
+    tracks = TrackStore(30)
+    first = _location(0xFFFF, 45.7)
+    tracks.update(first, 100, 100)
+    if published:
+        (marker,) = tracks.snapshot(100)
+    for i in range(8):
+        position = replace(
+            _location(0xFFFF, 45.71 + i * 0.001, counter=i),
+            source_mac="02:00:00:00:00:02",
+            identifiers=frozenset(),
+        )
+        tracks.update(position, 101 + i, 101 + i)
+    identity = replace(first, source_mac=position.source_mac, position=None)
+    tracks.update(identity, 110, 110)
+    (merged,) = tracks.snapshot(110)
+    assert merged.position == position.position
+    if published:
+        assert merged.key == marker.key
+    tracks.update(replace(position, receiver="garage"), 112, 112)
+    assert tracks.snapshot(138)[0].position is None
+
+
+def test_receiver_alternation_keeps_radio_attributes_together():
+    tracks = TrackStore(30)
+    roof = _location(0xFFFF, 45.7)
+    garage = replace(roof, receiver="garage", channel=1, rssi=-50)
+    for tick in range(60):
+        frame = replace(garage if tick % 2 else roof, counter=tick)
+        tracks.update(frame, tick, tick)
+        (detection,) = tracks.snapshot(tick)
+        assert (detection.receiver, detection.channel, detection.rssi) == (
+            "roof",
+            6,
+            -62,
+        )
+    tracks.update(replace(garage, counter=60), 60, 60)
+    (detection,) = tracks.snapshot(61)
+    assert (detection.receiver, detection.channel, detection.rssi) == ("garage", 1, -50)
+    moved = _location(0xFFFF, 45.72)
+    tracks.update(moved, 62, 62)
+    assert tracks.snapshot(62)[0].position == moved.position
+    assert tracks.snapshot(62)[0].receiver == "roof"
+
+
 def test_signal_refresh_and_immediate_position_updates():
     tracks = TrackStore(60)
     original = _location(0xFFFF, 45.7)
@@ -248,7 +319,8 @@ def test_signal_refresh_and_immediate_position_updates():
     (detection,) = tracks.snapshot(131)
     assert detection.position == moved.position and detection.rssi == -68
     tracks.update(replace(moved, receiver="garage", rssi=-60), 132, 132)
-    (detection,) = tracks.snapshot(132)
+    assert tracks.snapshot(132)[0].receiver == "roof"
+    (detection,) = tracks.snapshot(134)
     assert detection.receiver == "garage" and detection.rssi == -60
 
 
@@ -277,6 +349,7 @@ class NativeReceiver:
             name=READ_ACTION, args=[], supports_response=SupportsResponseType.ONLY
         )
         self.services = {1: self.action}
+        self.disconnect_callbacks = set()
         self.client = self
         self.replies = asyncio.Queue()
         self.pending = 0
@@ -305,7 +378,7 @@ class NativeReceiver:
 
 @pytest.mark.asyncio
 async def test_setup_receive_expire_and_unload(
-    hass, monkeypatch, enable_custom_integrations
+    recorder_mock, hass, monkeypatch, enable_custom_integrations
 ):
     """Exercise native reads, multiple receivers, expiry, retry and cancellation."""
     clock = Mock(return_value=100.0)
@@ -371,10 +444,28 @@ async def test_setup_receive_expire_and_unload(
     assert hass.states.get(count_id).state == "1"
     assert hass.states.get(presence_id).state == "on"
     (marker,) = hass.states.async_all("geo_location")
+    assert marker.entity_id.startswith("geo_location.rid_watch_drone_")
+    assert _SERIAL.lower() not in marker.entity_id
     assert marker.attributes["aircraft_id"] == _SERIAL
     assert marker.attributes["latitude"] == 45.7
     assert marker.attributes["receiver"] == "roof"
     assert marker.attributes["altitude_reference"] == "wgs84_ellipsoid"
+
+    await async_wait_recording_done(hass)
+    history = await recorder_mock.async_add_executor_job(
+        get_significant_states,
+        hass,
+        now - timedelta(seconds=1),
+        None,
+        [marker.entity_id, count_id, presence_id],
+    )
+    recorded = history[marker.entity_id][-1].attributes
+    assert recorded["source"] == DOMAIN
+    assert not {"latitude", "longitude", "friendly_name", "aircraft_id"}.intersection(
+        recorded
+    )
+    assert history[count_id][-1].state == "1"
+    assert history[presence_id][-1].state == "on"
 
     clock.return_value = 110
     moved = _REMOTE_ID[:34] + pack("<i", 457100000) + _REMOTE_ID[38:]
@@ -407,6 +498,18 @@ async def test_setup_receive_expire_and_unload(
     await tick(39)
     assert hass.states.get(presence_id).state == "off"
     assert other.runtime_data.pending == 0
+
+    # ESPHome replaces the callback set even if it reconnects between two ticks.
+    roof.disconnect_callbacks = set()
+    await tick(41)
+    assert hass.states.get(count_id).state == "unavailable"
+    await roof.send(_row())  # The response belongs to the old connection.
+    await tick(43)
+    assert hass.states.get(count_id).state == "unavailable"
+    assert not hass.states.async_all("geo_location")
+    await roof.send()
+    await tick(45)
+    assert hass.states.get(count_id).state == "0"
 
     original = entry.runtime_data
     options = await hass.config_entries.options.async_init(entry.entry_id)

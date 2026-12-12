@@ -28,3 +28,6 @@ class DronePresence(RidWatchEntity, BinarySensorEntity):
     @property
     def is_on(self) -> bool:
         return bool(self.coordinator.data)
+
+    def _status(self) -> bool | None:
+        return self.is_on if self.available else None

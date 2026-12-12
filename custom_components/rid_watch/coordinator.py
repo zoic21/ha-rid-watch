@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 
 from aioesphomeapi import APIConnectionError, SupportsResponseType, UserService
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
@@ -79,7 +79,7 @@ class RidWatchCoordinator(DataUpdateCoordinator[tuple[Detection, ...]]):
         self._receivers = frozenset(config[CONF_RECEIVERS])
         self._timeout = config[CONF_TIMEOUT]
         self._tracks = TrackStore(self._timeout)
-        self._healthy: dict[str, RuntimeEntryData] = {}
+        self._healthy: dict[str, set[CALLBACK_TYPE]] = {}
         self.data = ()
         self.receivers_online = False
 
@@ -105,29 +105,32 @@ class RidWatchCoordinator(DataUpdateCoordinator[tuple[Detection, ...]]):
         """Renew a five-second long poll on the current ESPHome connection."""
         while True:
             runtime = self._connected_receiver(device_id)
-            if runtime is not None:
-                action = read_action(runtime)
-                if action is not None:
-                    try:
-                        response = await runtime.client.execute_service(
-                            action,
-                            {},
-                            return_response=True,
-                            timeout=10.0,
-                        )
-                        if (
-                            runtime is self._connected_receiver(device_id)
-                            and response
-                            and response.success
-                            and response.response_data
-                            and self._ingest_batch(response.response_data, runtime.name)
-                        ):
-                            self._healthy[device_id] = runtime
-                            continue
-                    except (APIConnectionError, TimeoutError, ValueError) as err:
-                        _LOGGER.debug(
-                            "Could not read frames from %s: %s", runtime.name, err
-                        )
+            if runtime is not None and (action := read_action(runtime)) is not None:
+                # ESPHome reuses runtime_data but replaces this set on disconnect.
+                session = runtime.disconnect_callbacks
+                try:
+                    response = await runtime.client.execute_service(
+                        action,
+                        {},
+                        return_response=True,
+                        timeout=10.0,
+                    )
+                    if runtime.disconnect_callbacks is not session:
+                        self._healthy.pop(device_id, None)
+                        continue
+                    if (
+                        runtime is self._connected_receiver(device_id)
+                        and response
+                        and response.success
+                        and response.response_data
+                        and self._ingest_batch(response.response_data, runtime.name)
+                    ):
+                        self._healthy[device_id] = session
+                        continue
+                except (APIConnectionError, TimeoutError, ValueError) as err:
+                    _LOGGER.debug(
+                        "Could not read frames from %s: %s", runtime.name, err
+                    )
             self._healthy.pop(device_id, None)
             await asyncio.sleep(1)
 
@@ -164,8 +167,9 @@ class RidWatchCoordinator(DataUpdateCoordinator[tuple[Detection, ...]]):
     def _async_publish(self, _now: datetime) -> None:
         data = self._tracks.snapshot(monotonic())
         online = any(
-            self._connected_receiver(device_id) is runtime
-            for device_id, runtime in self._healthy.items()
+            (runtime := self._connected_receiver(device_id)) is not None
+            and runtime.disconnect_callbacks is session
+            for device_id, session in self._healthy.items()
         )
         if data != self.data or online != self.receivers_online:
             self.receivers_online = online

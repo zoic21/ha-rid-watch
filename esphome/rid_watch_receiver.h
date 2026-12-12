@@ -35,6 +35,25 @@ inline uint32_t first_dwell_ms(uint32_t base, uint32_t random) {
   return extra > std::numeric_limits<uint32_t>::max() - base ? std::numeric_limits<uint32_t>::max() : base + extra;
 }
 
+// Keep scanning after an error. Revisiting the channel we are stuck on
+// does not prove that the radio can switch channels again.
+struct ChannelScan {
+  uint8_t active{};
+  size_t cycle_size{};
+  size_t missed_slots{};
+
+  bool healthy() const { return missed_slots < cycle_size; }
+
+  template<typename Tune> void hop(uint8_t target, Tune tune) {
+    if (target != active && tune(target)) {
+      active = target;
+      missed_slots = 0;
+    } else if ((target != active || missed_slots != 0) && healthy()) {
+      ++missed_slots;
+    }
+  }
+};
+
 #ifdef ESP_PLATFORM
 struct ReceivedFrame {
   const char *transport;
@@ -50,7 +69,6 @@ class WifiReceiver {
  public:
   template<size_t N> void start(const uint8_t (&channels)[N], uint32_t dwell_ms, const char *country) {
     channels_ = channels;
-    channel_count_ = N;
     dwell_ms_ = dwell_ms;
     if (dwell_ms_ < 25 || N == 0 || std::strlen(country) != 2) {
       ESP_LOGE(TAG, "Configure Wi-Fi channels, a dwell of at least 25 ms and a two-letter country code");
@@ -77,31 +95,33 @@ class WifiReceiver {
         !check(esp_wifi_set_promiscuous_filter(&filter), "filter management frames") ||
         !check(esp_wifi_set_promiscuous_rx_cb(receive), "register receive callback") ||
         !check(esp_wifi_set_promiscuous(true), "enable packet reception") ||
-        !set_channel(channels_[0])) {
+        !check(esp_wifi_set_channel(channels_[0], WIFI_SECOND_CHAN_NONE), "set channel")) {
       esp_wifi_stop();
       esp_wifi_deinit();
       return;
     }
 
+    scan_ = {channels_[0], N};
     current_dwell_ms_ = first_dwell_ms(dwell_ms_, esp_random());
-    started_ = true;
     last_hop_ms_ = esphome::millis();
-    ESP_LOGI(TAG, "Listening for Remote ID on %u channel entries", static_cast<unsigned>(channel_count_));
+    ESP_LOGI(TAG, "Listening for Remote ID on %u channel entries", static_cast<unsigned>(N));
   }
 
   void begin_read() {
     last_read_ms_ = esphome::millis();
-    listening_.store(true, std::memory_order_relaxed);
+    listening_.store(scan_.healthy(), std::memory_order_relaxed);
   }
 
-  bool can_reply() const { return !started_ || uxQueueMessagesWaiting(queue_) != 0; }
+  bool can_reply() const { return !scan_.healthy() || uxQueueMessagesWaiting(queue_) != 0; }
 
   void read_frames(JsonObject root) {
     root["version"] = 1;
-    root["ready"] = started_;
+    root["ready"] = scan_.healthy();
     auto frames = root["frames"].to<JsonArray>();
+    if (!scan_.healthy())
+      return;
     ReceivedFrame frame;
-    for (size_t i = 0; started_ && i < 4 && xQueueReceive(queue_, &frame, 0) == pdTRUE; ++i) {
+    for (size_t i = 0; i < 4 && xQueueReceive(queue_, &frame, 0) == pdTRUE; ++i) {
       char source[esphome::format_hex_pretty_size(MAC_SIZE)];
       char payload[esphome::format_hex_size(MAX_PAYLOAD_SIZE)];
       esphome::format_hex_pretty_to(source, frame.source, MAC_SIZE);
@@ -117,15 +137,23 @@ class WifiReceiver {
   }
 
   void poll() {
-    if (!started_)
+    if (scan_.cycle_size == 0)
       return;
 
     const uint32_t now = esphome::millis();
-    if (channel_count_ > 1 && now - last_hop_ms_ >= current_dwell_ms_) {
-      const uint8_t previous = channels_[channel_index_];
-      channel_index_ = (channel_index_ + 1) % channel_count_;
-      if (channels_[channel_index_] != previous)
-        set_channel(channels_[channel_index_]);
+    if (scan_.cycle_size > 1 && now - last_hop_ms_ >= current_dwell_ms_) {
+      channel_index_ = (channel_index_ + 1) % scan_.cycle_size;
+      const bool was_healthy = scan_.healthy();
+      scan_.hop(channels_[channel_index_], [](uint8_t channel) {
+        return esp_wifi_set_channel(channel, WIFI_SECOND_CHAN_NONE) == ESP_OK;
+      });
+      if (was_healthy && !scan_.healthy()) {
+        listening_.store(false, std::memory_order_relaxed);
+        xQueueReset(queue_);
+        ESP_LOGE(TAG, "Wi-Fi channel switching failed for an entire scan; retrying");
+      } else if (!was_healthy && scan_.healthy()) {
+        ESP_LOGI(TAG, "Wi-Fi channel switching recovered");
+      }
       current_dwell_ms_ = channel_index_ == 0 ? first_dwell_ms(dwell_ms_, esp_random()) : dwell_ms_;
       last_hop_ms_ = now;
     }
@@ -148,10 +176,6 @@ class WifiReceiver {
       return true;
     ESP_LOGE(TAG, "Wi-Fi could not %s: %s", operation, esp_err_to_name(result));
     return false;
-  }
-
-  static bool set_channel(uint8_t channel) {
-    return check(esp_wifi_set_channel(channel, WIFI_SECOND_CHAN_NONE), "set channel");
   }
 
   static void receive(void *buffer, wifi_promiscuous_pkt_type_t type) {
@@ -188,13 +212,12 @@ class WifiReceiver {
   std::atomic<bool> listening_{};
   uint32_t last_read_ms_{};
   const uint8_t *channels_{};
-  size_t channel_count_{};
+  ChannelScan scan_{};
   size_t channel_index_{};
   uint32_t dwell_ms_{};
   uint32_t current_dwell_ms_{};
   uint32_t last_hop_ms_{};
   uint32_t last_report_ms_{};
-  bool started_{};
 };
 
 inline WifiReceiver receiver;

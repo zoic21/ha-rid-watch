@@ -44,6 +44,30 @@ void check_nan() {
   assert(reports(frame).empty());
 }
 
+void check_scan_health() {
+  rid_watch::ChannelScan scan{};
+  assert(!scan.healthy());
+  scan = {6, 3};
+  const auto fail = [](uint8_t) { return false; };
+  const auto success = [](uint8_t) { return true; };
+  scan.hop(1, fail);
+  assert(scan.healthy() && scan.active == 6);
+  scan.hop(11, success);
+  assert(scan.healthy() && scan.active == 11);
+  scan.hop(6, fail);
+  scan.hop(1, fail);
+  assert(scan.healthy());
+  scan.hop(11, success);  // Already on 11, no real change of channel.
+  assert(!scan.healthy());
+  scan.hop(6, fail);
+  assert(!scan.healthy());
+  scan.hop(1, success);
+  assert(scan.healthy() && scan.active == 1);
+  scan = {6, 1};
+  scan.hop(6, fail);
+  assert(scan.healthy());
+}
+
 void check_scan(unsigned dwell, const std::vector<int> &channels) {
   // Exercise the configured channel list and the receiver's 25 ms polling cadence.
   for (unsigned seed = 0; seed < 32; ++seed) {
@@ -72,5 +96,6 @@ int main(int argc, char **argv) {
     channels.push_back(std::stoi(argv[i]));
   check_beacons();
   check_nan();
+  check_scan_health();
   check_scan(std::stoul(argv[1]), channels);
 }
